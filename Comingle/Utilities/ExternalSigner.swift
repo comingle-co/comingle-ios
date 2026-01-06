@@ -165,14 +165,16 @@ class ExternalSigner: ObservableObject {
         switch pendingRequest.type {
         case .signEvent:
             // Get the signed event
+            // Try base64-encoded first (preferred format)
             if let eventBase64 = queryItems.first(where: { $0.name == "event" })?.value,
                let eventData = Data(base64Encoded: eventBase64),
-               let eventJSON = String(data: eventData, encoding: .utf8),
                let event = try? JSONDecoder().decode(NostrEvent.self, from: eventData) {
                 pendingRequest.completion(.success(event))
-            } else if let eventJSON = queryItems.first(where: { $0.name == "event" })?.value?.removingPercentEncoding,
-                      let eventData = eventJSON.data(using: .utf8),
-                      let event = try? JSONDecoder().decode(NostrEvent.self, from: eventData) {
+            }
+            // Fallback: try direct JSON (URLComponents already percent-decodes values)
+            else if let eventJSON = queryItems.first(where: { $0.name == "event" })?.value,
+                    let eventData = eventJSON.data(using: .utf8),
+                    let event = try? JSONDecoder().decode(NostrEvent.self, from: eventData) {
                 pendingRequest.completion(.success(event))
             } else {
                 pendingRequest.completion(.failure(.invalidResponse))
