@@ -133,37 +133,86 @@ struct EventView: View, EventCreating {
     }
 
     func createOrUpdateRSVP(_ status: CalendarEventRSVPStatus) {
-        guard let keypair = appState.keypair else {
+        // Check if status is already set
+        if let currentUserRSVP, currentUserRSVP.status == status {
             return
         }
 
+        let rsvpIdentifier = currentUserRSVP?.identifier
+
+        // Try local signing first
+        if let keypair = appState.keypair {
+            createRSVPLocally(status: status, identifier: rsvpIdentifier, keypair: keypair)
+            return
+        }
+
+        // Try external signing
+        if EventSigningService.shared.shouldUseExternalSigner(appState: appState) {
+            createRSVPExternally(status: status, identifier: rsvpIdentifier)
+            return
+        }
+
+        print("No signing method available for RSVP")
+    }
+
+    private func createRSVPLocally(status: CalendarEventRSVPStatus, identifier: String?, keypair: Keypair) {
         let createdRSVP: CalendarEventRSVP?
 
-        if let currentUserRSVP, let rsvpIdentifier = currentUserRSVP.identifier {
-            guard currentUserRSVP.status != status else {
-                return
-            }
-
-            createdRSVP = try? calendarEventRSVP(withIdentifier: rsvpIdentifier, calendarEventCoordinates: eventCoordinates, status: status, signedBy: keypair)
+        if let identifier = identifier {
+            createdRSVP = try? calendarEventRSVP(withIdentifier: identifier, calendarEventCoordinates: eventCoordinates, status: status, signedBy: keypair)
         } else {
             createdRSVP = try? calendarEventRSVP(calendarEventCoordinates: eventCoordinates, status: status, signedBy: keypair)
         }
 
         if let createdRSVP {
-            let persistentNostrEvent = PersistentNostrEvent(nostrEvent: createdRSVP)
-            appState.modelContext.insert(persistentNostrEvent)
+            handleSignedRSVP(createdRSVP)
+        }
+    }
 
-            do {
-                try appState.modelContext.save()
-            } catch {
-                print("Unable to save RSVP to SwiftData. \(error)")
+    private func createRSVPExternally(status: CalendarEventRSVPStatus, identifier: String?) {
+        guard let unsignedJSON = UnsignedEventBuilder.calendarEventRSVP(
+            identifier: identifier,
+            calendarEventCoordinates: eventCoordinates.tag.value,
+            status: status
+        ) else {
+            print("Failed to build unsigned RSVP event")
+            return
+        }
+
+        isChangingRSVP = true
+
+        ExternalSigner.shared.requestSignEvent(eventJSON: unsignedJSON) { [weak appState] result in
+            DispatchQueue.main.async {
+                self.isChangingRSVP = false
+
+                switch result {
+                case .success(let signedEvent):
+                    if let rsvp = signedEvent as? CalendarEventRSVP {
+                        self.handleSignedRSVP(rsvp)
+                    } else {
+                        print("Signed event is not a CalendarEventRSVP")
+                    }
+                case .failure(let error):
+                    print("External signing failed: \(error.localizedDescription)")
+                }
             }
+        }
+    }
 
-            appState.relayWritePool.publishEvent(createdRSVP)
+    private func handleSignedRSVP(_ createdRSVP: CalendarEventRSVP) {
+        let persistentNostrEvent = PersistentNostrEvent(nostrEvent: createdRSVP)
+        appState.modelContext.insert(persistentNostrEvent)
 
-            if let rsvpEventCoordinates = createdRSVP.replaceableEventCoordinates()?.tag.value {
-                appState.updateCalendarEventRSVP(createdRSVP, rsvpEventCoordinates: rsvpEventCoordinates)
-            }
+        do {
+            try appState.modelContext.save()
+        } catch {
+            print("Unable to save RSVP to SwiftData. \(error)")
+        }
+
+        appState.relayWritePool.publishEvent(createdRSVP)
+
+        if let rsvpEventCoordinates = createdRSVP.replaceableEventCoordinates()?.tag.value {
+            appState.updateCalendarEventRSVP(createdRSVP, rsvpEventCoordinates: rsvpEventCoordinates)
         }
     }
 

@@ -35,8 +35,23 @@ struct ComingleApp: App {
         WindowGroup {
             ContentView(modelContext: container.mainContext)
                 .environmentObject(appState)
+                .onOpenURL { url in
+                    handleIncomingURL(url)
+                }
         }
         .modelContainer(container)
+    }
+
+    /// Handles incoming URLs (DIP-05 signer callbacks).
+    @MainActor
+    private func handleIncomingURL(_ url: URL) {
+        // Try to handle as signer callback
+        if ExternalSigner.shared.handleCallback(url: url) {
+            return
+        }
+
+        // Handle other URL schemes here if needed
+        print("Unhandled URL: \(url)")
     }
 
     @MainActor
