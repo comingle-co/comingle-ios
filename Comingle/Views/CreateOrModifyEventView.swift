@@ -24,7 +24,7 @@ struct CreateOrModifyEventView: View {
     }
 
     var body: some View {
-        if viewModel.appState.keypair != nil && (viewModel.existingEvent == nil || viewModel.appState.publicKey?.hex == viewModel.existingEvent?.pubkey) {
+        if viewModel.canSign && (viewModel.existingEvent == nil || viewModel.appState.publicKey?.hex == viewModel.existingEvent?.pubkey) {
             Form {
                 let eventTitle = String(localized: "Text indicating that the field is for entering an event title.", comment: "Text indicating that the field is for entering an event title.")
                 Section {
@@ -205,14 +205,24 @@ struct CreateOrModifyEventView: View {
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
                     Button(action: {
+                        viewModel.onSaveSuccess = { dismiss() }
                         if viewModel.saveEvent() {
                             dismiss()
                         }
                     }, label: {
-                        Text("Save", comment: "Button to save a form.")
+                        if viewModel.isSaving {
+                            ProgressView()
+                        } else {
+                            Text("Save", comment: "Button to save a form.")
+                        }
                     })
-                    .disabled(!viewModel.canSave)
+                    .disabled(!viewModel.canSave || viewModel.isSaving)
                 }
+            }
+            .alert("Error", isPresented: .constant(viewModel.saveError != nil)) {
+                Button("OK") { viewModel.saveError = nil }
+            } message: {
+                Text(viewModel.saveError ?? "")
             }
         } else {
             // This view should not be used unless the user is signed in with a private key.
@@ -270,6 +280,10 @@ extension CreateOrModifyEventView {
         var isShowingParticipantSelector: Bool = false
 
         var participants = Set<EventCreationParticipant>()
+
+        var isSaving: Bool = false
+        var saveError: String?
+        var onSaveSuccess: (() -> Void)?
 
         init(appState: AppState, existingEvent: TimeBasedCalendarEvent?) {
             self.appState = appState
@@ -354,100 +368,134 @@ extension CreateOrModifyEventView {
             URL(string: referenceToAdd)
         }
 
+        var canSign: Bool {
+            EventSigningService.shared.canSign(appState: appState)
+        }
+
         var canSave: Bool {
-            appState.keypair != nil && start <= end && !trimmedTitle.isEmpty && (trimmedImageString.isEmpty || validatedImageURL != nil)
+            canSign && start <= end && !trimmedTitle.isEmpty && (trimmedImageString.isEmpty || validatedImageURL != nil)
         }
 
         func saveEvent() -> Bool {
-            guard let keypair = appState.keypair else {
-                return false
+            // Try local signing first
+            if let keypair = appState.keypair {
+                return saveEventLocally(keypair: keypair)
             }
 
-            do {
-                let calendarEventParticipants = participants.compactMap {
-                    if let publicKey = PublicKey(hex: $0.publicKeyHex) {
-                        let trimmedRole = $0.role.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if trimmedRole.isEmpty {
-                            return CalendarEventParticipant(pubkey: publicKey)
-                        } else {
-                            return CalendarEventParticipant(pubkey: publicKey, role: $0.role)
-                        }
-                    } else {
-                        return nil
-                    }
-                }
-
-                let endOrNil: Date?
-                if end == start {
-                    endOrNil = nil
-                } else {
-                    endOrNil = end
-                }
-
-                let startTimeZoneOrNil: TimeZone?
-                if !isSettingTimeZone {
-                    startTimeZoneOrNil = nil
-                } else {
-                    startTimeZoneOrNil = startTimeZoneOrCurrent
-                }
-
-                let locationsOrNil: [String]?
-                let trimmedLocation = location.trimmingCharacters(in: .whitespacesAndNewlines)
-                if trimmedLocation.isEmpty {
-                    locationsOrNil = nil
-                } else {
-                    locationsOrNil = [trimmedLocation]
-                }
-
-                let hashtagsOrNil: [String]?
-                if hashtags.isEmpty {
-                    hashtagsOrNil = nil
-                } else {
-                    hashtagsOrNil = Array(hashtags)
-                }
-
-                let referencesOrNil: [URL]?
-                if references.isEmpty {
-                    referencesOrNil = nil
-                } else {
-                    referencesOrNil = Array(references)
-                }
-
-                let event = try timeBasedCalendarEvent(
-                    withIdentifier: existingEvent?.identifier ?? UUID().uuidString,
-                    title: trimmedTitle,
-                    summary: summary.trimmedOrNilIfEmpty,
-                    imageURL: validatedImageURL,
-                    description: description.trimmingCharacters(in: .whitespacesAndNewlines),
-                    startTimestamp: start,
-                    endTimestamp: endOrNil,
-                    startTimeZone: startTimeZoneOrNil,
-                    locations: locationsOrNil,
-                    geohash: geohash.trimmedOrNilIfEmpty,
-                    participants: calendarEventParticipants,
-                    hashtags: hashtagsOrNil,
-                    references: referencesOrNil,
-                    signedBy: keypair
-                )
-
-                if let calendarEventCoordinates = event.replaceableEventCoordinates()?.tag.value {
-                    appState.timeBasedCalendarEvents[calendarEventCoordinates] = event
-
-                    let persistentNostrEvent = PersistentNostrEvent(nostrEvent: event)
-                    appState.modelContext.insert(persistentNostrEvent)
-                    try appState.modelContext.save()
-
-                    appState.updateEventsTrie(oldEvent: existingEvent, newEvent: event)
-
-                    appState.relayWritePool.publishEvent(event)
-
-                    return true
-                }
-            } catch {
-                print("Unable to save time based calendar event. \(error)")
+            // Try external signing
+            if EventSigningService.shared.shouldUseExternalSigner(appState: appState) {
+                saveEventExternally()
+                return false // Will complete async via callback
             }
 
             return false
+        }
+
+        private func saveEventLocally(keypair: Keypair) -> Bool {
+            do {
+                let event = try buildAndSignEvent(keypair: keypair)
+                handleSignedEvent(event)
+                return true
+            } catch {
+                print("Unable to save time based calendar event. \(error)")
+                return false
+            }
+        }
+
+        private func saveEventExternally() {
+            guard let unsignedJSON = buildUnsignedEventJSON() else {
+                saveError = "Failed to build event"
+                return
+            }
+
+            isSaving = true
+
+            ExternalSigner.shared.requestSignEvent(eventJSON: unsignedJSON) { [weak self] result in
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    self.isSaving = false
+
+                    switch result {
+                    case .success(let signedEvent):
+                        if let event = signedEvent as? TimeBasedCalendarEvent {
+                            self.handleSignedEvent(event)
+                            self.onSaveSuccess?()
+                        } else {
+                            self.saveError = "Invalid signed event type"
+                        }
+                    case .failure(let error):
+                        self.saveError = error.localizedDescription
+                    }
+                }
+            }
+        }
+
+        private func buildAndSignEvent(keypair: Keypair) throws -> TimeBasedCalendarEvent {
+            let calendarEventParticipants = participants.compactMap {
+                if let publicKey = PublicKey(hex: $0.publicKeyHex) {
+                    let trimmedRole = $0.role.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if trimmedRole.isEmpty {
+                        return CalendarEventParticipant(pubkey: publicKey)
+                    } else {
+                        return CalendarEventParticipant(pubkey: publicKey, role: $0.role)
+                    }
+                } else {
+                    return nil
+                }
+            }
+
+            return try timeBasedCalendarEvent(
+                withIdentifier: existingEvent?.identifier ?? UUID().uuidString,
+                title: trimmedTitle,
+                summary: summary.trimmedOrNilIfEmpty,
+                imageURL: validatedImageURL,
+                description: description.trimmingCharacters(in: .whitespacesAndNewlines),
+                startTimestamp: start,
+                endTimestamp: end == start ? nil : end,
+                startTimeZone: isSettingTimeZone ? startTimeZoneOrCurrent : nil,
+                locations: location.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : [location.trimmingCharacters(in: .whitespacesAndNewlines)],
+                geohash: geohash.trimmedOrNilIfEmpty,
+                participants: calendarEventParticipants,
+                hashtags: hashtags.isEmpty ? nil : Array(hashtags),
+                references: references.isEmpty ? nil : Array(references),
+                signedBy: keypair
+            )
+        }
+
+        private func buildUnsignedEventJSON() -> String? {
+            UnsignedEventBuilder.timeBasedCalendarEvent(
+                identifier: existingEvent?.identifier ?? UUID().uuidString,
+                title: trimmedTitle,
+                startTimestamp: start,
+                endTimestamp: end == start ? nil : end,
+                startTimeZone: isSettingTimeZone ? startTimeZoneOrCurrent : nil,
+                locations: location.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? [] : [location.trimmingCharacters(in: .whitespacesAndNewlines)],
+                geohash: geohash.trimmedOrNilIfEmpty,
+                summary: summary.trimmedOrNilIfEmpty,
+                imageURL: validatedImageURL,
+                hashtags: Array(hashtags),
+                references: Array(references)
+            )
+        }
+
+        private func handleSignedEvent(_ event: TimeBasedCalendarEvent) {
+            guard let calendarEventCoordinates = event.replaceableEventCoordinates()?.tag.value else {
+                return
+            }
+
+            appState.timeBasedCalendarEvents[calendarEventCoordinates] = event
+
+            let persistentNostrEvent = PersistentNostrEvent(nostrEvent: event)
+            appState.modelContext.insert(persistentNostrEvent)
+
+            do {
+                try appState.modelContext.save()
+            } catch {
+                print("Unable to save to SwiftData. \(error)")
+            }
+
+            appState.updateEventsTrie(oldEvent: existingEvent, newEvent: event)
+            appState.relayWritePool.publishEvent(event)
         }
     }
 }

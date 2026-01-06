@@ -21,7 +21,7 @@ struct CreateOrModifyCalendarView: View {
     }
 
     var body: some View {
-        if viewModel.appState.keypair != nil && (viewModel.existingCalendarListEvent == nil || viewModel.appState.publicKey?.hex == viewModel.existingCalendarListEvent?.pubkey) {
+        if viewModel.canSign && (viewModel.existingCalendarListEvent == nil || viewModel.appState.publicKey?.hex == viewModel.existingCalendarListEvent?.pubkey) {
             Form {
                 let title = String(localized: "Title", comment: "Text indicating that the field is for entering a calendar title.")
                 Section {
@@ -57,14 +57,24 @@ struct CreateOrModifyCalendarView: View {
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
                     Button(action: {
+                        viewModel.onSaveSuccess = { dismiss() }
                         if viewModel.saveCalendarListEvent() {
                             dismiss()
                         }
                     }, label: {
-                        Text("Save", comment: "Button to save a form.")
+                        if viewModel.isSaving {
+                            ProgressView()
+                        } else {
+                            Text("Save", comment: "Button to save a form.")
+                        }
                     })
-                    .disabled(!viewModel.canSave)
+                    .disabled(!viewModel.canSave || viewModel.isSaving)
                 }
+            }
+            .alert("Error", isPresented: .constant(viewModel.saveError != nil)) {
+                Button("OK") { viewModel.saveError = nil }
+            } message: {
+                Text(viewModel.saveError ?? "")
             }
         } else {
             // This view should not be used unless the user is signed in with a private key.
@@ -84,6 +94,10 @@ extension CreateOrModifyCalendarView {
         var description: String = ""
         var imageString: String = ""
         var timeBasedCalendarEventsCoordinates = OrderedSet<EventCoordinates>()
+
+        var isSaving: Bool = false
+        var saveError: String?
+        var onSaveSuccess: (() -> Void)?
 
         init(appState: AppState, existingCalendarListEvent: CalendarListEvent?) {
             self.appState = appState
@@ -126,17 +140,32 @@ extension CreateOrModifyCalendarView {
             }
         }
 
+        var canSign: Bool {
+            EventSigningService.shared.canSign(appState: appState)
+        }
+
         var canSave: Bool {
-            appState.keypair != nil && !trimmedTitle.isEmpty && (trimmedImageString.isEmpty || validatedImageURL != nil)
+            canSign && !trimmedTitle.isEmpty && (trimmedImageString.isEmpty || validatedImageURL != nil)
         }
 
         func saveCalendarListEvent() -> Bool {
-            guard let keypair = appState.keypair else {
+            // Try local signing first
+            if let keypair = appState.keypair {
+                return saveLocally(keypair: keypair)
+            }
+
+            // Try external signing
+            if EventSigningService.shared.shouldUseExternalSigner(appState: appState) {
+                saveExternally()
                 return false
             }
 
+            return false
+        }
+
+        private func saveLocally(keypair: Keypair) -> Bool {
             do {
-                let calendarListEvent = try calendarListEvent(
+                let event = try calendarListEvent(
                     withIdentifier: existingCalendarListEvent?.identifier ?? UUID().uuidString,
                     title: trimmedTitle,
                     description: trimmedDescription,
@@ -144,25 +173,65 @@ extension CreateOrModifyCalendarView {
                     imageURL: validatedImageURL,
                     signedBy: keypair
                 )
-
-                if let calendarListEventCoordinates = calendarListEvent.replaceableEventCoordinates()?.tag.value {
-                    appState.calendarListEvents[calendarListEventCoordinates] = calendarListEvent
-
-                    let persistentNostrEvent = PersistentNostrEvent(nostrEvent: calendarListEvent)
-                    appState.modelContext.insert(persistentNostrEvent)
-                    try appState.modelContext.save()
-
-                    appState.updateCalendarsTrie(oldCalendar: existingCalendarListEvent, newCalendar: calendarListEvent)
-
-                    appState.relayWritePool.publishEvent(calendarListEvent)
-
-                    return true
-                }
+                handleSignedEvent(event)
+                return true
             } catch {
-                print("Unable to save time based calendar event. \(error)")
+                print("Unable to save calendar list event. \(error)")
+                return false
+            }
+        }
+
+        private func saveExternally() {
+            guard let unsignedJSON = UnsignedEventBuilder.calendarListEvent(
+                identifier: existingCalendarListEvent?.identifier ?? UUID().uuidString,
+                title: trimmedTitle,
+                description: trimmedDescription.isEmpty ? nil : trimmedDescription,
+                imageURL: validatedImageURL
+            ) else {
+                saveError = "Failed to build calendar event"
+                return
             }
 
-            return false
+            isSaving = true
+
+            ExternalSigner.shared.requestSignEvent(eventJSON: unsignedJSON) { [weak self] result in
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    self.isSaving = false
+
+                    switch result {
+                    case .success(let signedEvent):
+                        if let event = signedEvent as? CalendarListEvent {
+                            self.handleSignedEvent(event)
+                            self.onSaveSuccess?()
+                        } else {
+                            self.saveError = "Invalid signed event type"
+                        }
+                    case .failure(let error):
+                        self.saveError = error.localizedDescription
+                    }
+                }
+            }
+        }
+
+        private func handleSignedEvent(_ event: CalendarListEvent) {
+            guard let calendarListEventCoordinates = event.replaceableEventCoordinates()?.tag.value else {
+                return
+            }
+
+            appState.calendarListEvents[calendarListEventCoordinates] = event
+
+            let persistentNostrEvent = PersistentNostrEvent(nostrEvent: event)
+            appState.modelContext.insert(persistentNostrEvent)
+
+            do {
+                try appState.modelContext.save()
+            } catch {
+                print("Unable to save to SwiftData. \(error)")
+            }
+
+            appState.updateCalendarsTrie(oldCalendar: existingCalendarListEvent, newCalendar: event)
+            appState.relayWritePool.publishEvent(event)
         }
     }
 }

@@ -121,6 +121,9 @@ struct SettingsView: View {
                 NavigationLink(destination: AppearanceSettingsView(modelContext: viewModel.appState.modelContext, publicKeyHex: viewModel.publicKeyHex)) {
                     Label(String(localized: "Appearance", comment: "Settings section for appearance of the app."), systemImage: "eye")
                 }
+                NavigationLink(destination: SignerSettingsView()) {
+                    Label(String(localized: "Signer", comment: "Settings section for signing method."), systemImage: "signature")
+                }
             },
             header: {
                 Text("Settings for \(viewModel.activeProfileName)", comment: "Section title for settings for profile")

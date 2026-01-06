@@ -15,6 +15,8 @@ struct SignInView: View, RelayURLValidating {
 
     @EnvironmentObject var appState: AppState
 
+    @AppStorage("useExternalSigner") private var useExternalSigner: Bool = false
+
     @State private var nostrIdentifier: String = ""
     @State private var primaryRelay: String = ""
 
@@ -117,7 +119,13 @@ struct SignInView: View, RelayURLValidating {
                         if keypair != nil {
                             Text("You have entered a private key, which means you will be able to view, create, modify, and RSVP to events.", comment: "Footer text indicating what it means to have a private key entered.")
                         } else if publicKey != nil {
-                            Text("You have entered a public key, which means you will be able to only view events.", comment: "Footer text indicating what it means to use a public key.")
+                            if useExternalSigner && ExternalSigner.shared.isSignerAvailable {
+                                Text("You have entered a public key. Events will be signed by Damus.", comment: "Footer text indicating external signer will be used.")
+                            } else if useExternalSigner {
+                                Text("You have entered a public key. External signer is enabled but Damus is not installed.", comment: "Footer text indicating external signer is not available.")
+                            } else {
+                                Text("You have entered a public key, which means you will be able to only view events.", comment: "Footer text indicating what it means to use a public key.")
+                            }
                         }
                     }
                 )
